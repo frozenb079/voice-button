@@ -5,7 +5,7 @@ if not exist .venv py -m venv .venv || exit /b 1
 .venv\Scripts\python -m pip install -q -r requirements.txt || exit /b 1
 set NV=.venv\Lib\site-packages\nvidia
 .venv\Scripts\pyinstaller --noconfirm --onedir --noconsole --name VoiceButton --icon icon.ico ^
-  --add-data "icon.ico;." --collect-data faster_whisper --collect-binaries ctranslate2 ^
+  --add-data "icon.ico;." --collect-data faster_whisper --collect-data customtkinter --collect-binaries ctranslate2 ^
   --add-binary "%NV%\cublas\bin\*.dll;nvidia\cublas\bin" ^
   --add-binary "%NV%\cudnn\bin\*.dll;nvidia\cudnn\bin" ^
   --add-binary "%NV%\cuda_nvrtc\bin\*.dll;nvidia\cuda_nvrtc\bin" ^

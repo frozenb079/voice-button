@@ -4,3 +4,4 @@ nvidia-cublas-cu12==12.9.2.10
 nvidia-cuda-nvrtc-cu12==12.9.86
 nvidia-cudnn-cu12==9.29.0.40
 pyinstaller==6.22.3
+customtkinter==6.0.0

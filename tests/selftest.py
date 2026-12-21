@@ -30,7 +30,8 @@ audio = audio[: len(audio) // vb.BLOCK * vb.BLOCK]
 q, texts, ready, done = queue.Queue(), [], threading.Event(), threading.Event()
 eng = vb.Engine(q.put)
 eng.on_text, eng.on_done = texts.append, done.set
-eng.load(sys.argv[1] if len(sys.argv) > 1 else "large-v3-turbo", lambda err=None: ready.set())
+eng.cfg["model"] = sys.argv[1] if len(sys.argv) > 1 else "large-v3-turbo"
+eng.load(lambda err=None: ready.set())
 
 
 def pump(event):
