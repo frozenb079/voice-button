@@ -602,12 +602,12 @@ class App:
 
         foot = ctk.CTkFrame(page, fg_color="transparent")
         foot.grid(row=2, column=0, sticky="we", padx=(0, 12), pady=(10, 0))
-        self.stats = ctk.CTkLabel(foot, text="", font=self.f(12), text_color=T["muted"])
-        self.stats.pack(side="left")
         btn = dict(font=self.f(12), width=0, height=28, corner_radius=14, fg_color="transparent",
                    hover_color=T["surface"], text_color=T["text"])
         ctk.CTkButton(foot, text="Очистить", command=self.clear, **btn).pack(side="right")
         ctk.CTkButton(foot, text="Копировать всё", command=self.copy_all, **btn).pack(side="right", padx=(0, 4))
+        self.stats = ctk.CTkLabel(foot, text="", font=self.f(12), text_color=T["muted"])  # после кнопок: место сначала им
+        self.stats.pack(side="left")
         self.show_stats()
 
     def build_orb(self):
@@ -656,7 +656,7 @@ class App:
                     button_color=T["line"], button_hover_color=T["muted"], text_color=T["text"],
                     dropdown_fg_color=T["surface"], dropdown_text_color=T["text"], dropdown_hover_color=T["line"],
                     dynamic_resizing=False)
-        sw = dict(text="", width=44, switch_width=40, switch_height=22, progress_color=T["accent"],
+        sw = dict(text="", width=44, switch_width=40, switch_height=22, border_width=0, progress_color=T["accent"],
                   fg_color=T["switch"],
                   button_color="#ffffff", button_hover_color="#ffffff")
         small_btn = dict(font=self.f(12), width=0, height=26, corner_radius=13, fg_color=T["line"],
@@ -1119,7 +1119,9 @@ class App:
         n = self.s["words"]
         minutes = round(n / 40)  # обычная скорость печати — около 40 слов в минуту
         text = f"{n:,} {plural(n, 'слово', 'слова', 'слов')}".replace(",", " ")
-        if minutes:
+        if minutes >= 60:
+            text += f", ≈{round(minutes / 60)} ч без клавиатуры"
+        elif minutes:
             text += f", ≈{minutes} {plural(minutes, 'минута', 'минуты', 'минут')} без клавиатуры"
         self.stats.configure(text=text)
 
