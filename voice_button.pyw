@@ -7,10 +7,16 @@ import tkinter as tk
 user32 = ctypes.windll.user32
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-# Второй экземпляр не запускаем, чтобы не плодить кнопки.
-_mutex = kernel32.CreateMutexW(None, False, "VoiceButton.SingleInstance")
+TITLE = "VoiceButton"
+
+# Повторный запуск закрывает прежнюю кнопку и занимает её место — иначе exe «не открывается».
+_mutex = kernel32.CreateMutexW(None, True, "VoiceButton.SingleInstance")
 if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-    sys.exit()
+    old = user32.FindWindowW(None, TITLE)
+    if old:
+        user32.PostMessageW(old, 0x0010, 0, 0)  # WM_CLOSE
+    if kernel32.WaitForSingleObject(_mutex, 5000) not in (0, 0x80):  # 0x80 — прежний процесс вышел
+        sys.exit()
 
 ctypes.windll.shcore.SetProcessDpiAwareness(2)  # чёткая отрисовка на экранах с масштабом
 S = round(64 * user32.GetDpiForSystem() / 96)
@@ -25,11 +31,12 @@ def dictate():
 
 
 root = tk.Tk()
+root.title(TITLE)
 root.overrideredirect(True)
 root.attributes("-topmost", True)
 root.attributes("-transparentcolor", KEY)  # углы вокруг круга прозрачные
 root.config(bg=KEY)
-root.geometry(f"{S}x{S}+40+200")
+root.geometry(f"{S}x{S}+{root.winfo_screenwidth() - S - S // 2}+{root.winfo_screenheight() // 2 - S // 2}")
 
 c = tk.Canvas(root, width=S, height=S, bg=KEY, highlightthickness=0, cursor="hand2")
 c.pack()
