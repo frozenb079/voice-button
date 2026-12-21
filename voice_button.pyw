@@ -38,6 +38,7 @@ for fn, res, args in (
     ("GetWindowLongW", wintypes.LONG, [HWND, ctypes.c_int]), ("SetWindowLongW", wintypes.LONG, [HWND, ctypes.c_int, wintypes.LONG]),
     ("MonitorFromPoint", wintypes.HMONITOR, [wintypes.POINT, wintypes.DWORD]),
     ("GetDC", wintypes.HDC, [HWND]), ("ReleaseDC", ctypes.c_int, [HWND, wintypes.HDC]),
+    ("SetWindowPos", wintypes.BOOL, [HWND, HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]),
 ):
     getattr(user32, fn).restype, getattr(user32, fn).argtypes = res, args
 
@@ -83,6 +84,7 @@ MODELS = {
 }
 LANGS = {"ru": "Русский", "en": "English", "": "Авто"}
 COMPUTE = {"auto": "Авто", "cuda": "Видеокарта", "cpu": "Процессор"}
+GPU_TYPES = ("float16", "int8_float16", "int8_float32", "float32")  # от лучшего к запасному
 THEME_NAMES = {"dark": "Тёмная", "light": "Светлая", "system": "Системная"}
 ACCENTS = ("#5b7cfa", "#9b6dff", "#1fae84", "#e9932b", "#e5528f")
 RANGES = {"threshold": (0.2, 0.9), "pause": (0.3, 2.0), "beam": (1, 10)}
@@ -132,10 +134,19 @@ def type_text(text):
 
 # ---------- настройки ----------
 
+def desktop():
+    """Настоящий рабочий стол: OneDrive и политики компаний часто переносят его из %USERPROFILE%\\Desktop."""
+    buf = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf) == 0:  # CSIDL_DESKTOPDIRECTORY
+        return buf.value
+    return os.path.join(os.path.expanduser("~"), "Desktop")
+
+
 SETTINGS = os.path.join(DATA, "settings.json")
+OLD_PATH = os.path.join(os.path.expanduser("~"), "Documents", "диктовка.txt")  # прежнее значение по умолчанию
 DEFAULTS = {
     "live": True, "clip": False, "txt": False,
-    "path": os.path.join(os.path.expanduser("~"), "Documents", "диктовка.txt"),
+    "path": os.path.join(desktop(), "диктовка.txt"),
     "model": "large-v3-turbo", "lang": "ru", "compute": "auto", "mic": "",
     "threshold": 0.5, "pause": 0.7, "beam": 5, "prompt": "",
     "theme": "dark", "accent": ACCENTS[0], "words": 0, "x": None, "y": None,
@@ -165,6 +176,8 @@ def sanitize(raw):
         if s[key] not in allowed:
             s[key] = DEFAULTS[key]
     s["prompt"] = s["prompt"][:500]
+    if s["path"] == OLD_PATH:  # путь никто не выбирал — переносим на рабочий стол
+        s["path"] = DEFAULTS["path"]
     if s["x"] is None or s["y"] is None:
         s["x"] = s["y"] = None
     return s
@@ -268,15 +281,20 @@ class Engine:
             self.phase = "load"
             model, device = None, "процессор"
             if compute != "cpu" and ctranslate2.get_cuda_device_count() > 0:
-                try:
-                    model = WhisperModel(path, device="cuda", compute_type="float16")
-                    list(model.transcribe(np.zeros(RATE, dtype="float32"), language="ru")[0])  # генератор: без list() cuDNN не проверится
-                    device = "видеокарта"
-                except Exception as e:
-                    print("CUDA недоступна:", repr(e))
-                    model = None
+                # GTX 10xx и старше не умеют float16, карты на 2–4 ГБ могут не вместить модель — пробуем два лучших типа
+                kinds = [k for k in GPU_TYPES if k in ctranslate2.get_supported_compute_types("cuda")][:2]
+                for kind in kinds:
+                    try:
+                        model = WhisperModel(path, device="cuda", compute_type=kind)
+                        list(model.transcribe(np.zeros(RATE, dtype="float32"), language="ru")[0])  # генератор: без list() cuDNN не проверится
+                        device = "видеокарта"
+                        break
+                    except Exception as e:
+                        print(f"Видеокарта не справилась ({kind}):", repr(e))
+                        model = None
             if model is None:
-                model = WhisperModel(path, device="cpu", compute_type="int8", cpu_threads=min(8, os.cpu_count() or 4))
+                kind = "int8" if "int8" in ctranslate2.get_supported_compute_types("cpu") else "float32"
+                model = WhisperModel(path, device="cpu", compute_type=kind, cpu_threads=min(8, os.cpu_count() or 4))
                 if compute == "cuda":
                     device = "процессор (видеокарта недоступна)"
             self.ui(lambda: self._accept(gen, model, device, on_ready))
@@ -394,6 +412,9 @@ class Engine:
 import customtkinter as ctk  # noqa: E402
 import darkdetect  # noqa: E402  (ставится вместе с customtkinter)
 
+# CTk красит заголовок окна, пряча и снова показывая окно — выглядит как перезапуск. Красим сами в apply_theme.
+ctk.CTk._deactivate_windows_window_header_manipulation = True
+
 THEMES = {
     "dark": dict(bg="#141519", surface="#1d1e24", line="#2b2d35", text="#ececf1", muted="#8b8e99"),
     "light": dict(bg="#f4f5f7", surface="#ffffff", line="#e2e4e9", text="#17181c", muted="#6b6f7a"),
@@ -475,12 +496,13 @@ class App:
         self.save_job = None
         self.dl_samples, self.dl_text_at = [], 0.0
         self.frame_dt = 1 / refresh_rate()
-        self.fade = None
+        self.veil_a, self.veil_dir, self.veil_swap = 0.0, 0, None
         self.frames = 0
 
         self.build()
         root.update_idletasks()
         self.hwnd = user32.GetParent(root.winfo_id())
+        self.apply_theme()
         self.set_noactivate(True)
 
         root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -498,34 +520,36 @@ class App:
             mode = "light" if darkdetect.theme() == "Light" else "dark"
         return {**THEMES[mode], "accent": self.s["accent"], "mode": mode}
 
+    def tones(self):
+        """Цвета для виджетов CTk парами (светлая, тёмная): при смене темы CTk перекрашивает их сам, без пересборки."""
+        L, D, a = THEMES["light"], THEMES["dark"], self.s["accent"]
+        return {**{k: (L[k], D[k]) for k in D}, "accent": a,
+                "switch": (blend(L["line"], L["muted"], 0.6), blend(D["line"], D["muted"], 0.25)),
+                "hover": (blend(L["line"], a, 0.3), blend(D["line"], a, 0.3))}
+
     def f(self, size, display=False):
         return ctk.CTkFont(self.display if display else self.font, size)
 
     def build(self):
-        """Строит всё окно заново — так проще всего сменить тему и акцент на лету."""
-        old = self.text.get("1.0", "end").strip() if getattr(self, "text", None) and not self.hint_shown() else ""
-        for w in self.root.winfo_children():
-            w.destroy()
-        self.particles = []
-        P = self.P = self.palette()
-        ctk.set_appearance_mode(P["mode"])  # цвет заголовка окна и полос прокрутки
-        self.root.configure(fg_color=P["bg"])
+        P, T = self.P, self.T = self.palette(), self.tones()
+        ctk.set_appearance_mode(P["mode"])
+        self.root.configure(fg_color=T["bg"])
         self.root.grid_columnconfigure(0, weight=1)
         self.root.grid_rowconfigure(2, weight=1)
 
         self.tabs = ctk.CTkSegmentedButton(
             self.root, values=["Диктовка", "Настройки"], command=self.show_page, font=self.f(13), height=32,
-            corner_radius=16, fg_color=P["surface"], unselected_color=P["surface"], selected_color=P["line"],
-            selected_hover_color=P["line"], unselected_hover_color=P["line"], text_color=P["text"])
+            corner_radius=16, fg_color=T["surface"], unselected_color=T["surface"], selected_color=T["line"],
+            selected_hover_color=T["line"], unselected_hover_color=T["line"], text_color=T["text"])
         self.tabs.grid(row=0, column=0, sticky="w", padx=20, pady=(16, 0))
 
         # Полоса загрузки модели — над обеими вкладками, чтобы её было видно, откуда бы ни меняли модель.
         self.strip = ctk.CTkFrame(self.root, fg_color="transparent")
         self.strip.grid(row=1, column=0, sticky="we", padx=20, pady=(10, 0))
-        self.strip_bar = ctk.CTkProgressBar(self.strip, height=4, corner_radius=2, fg_color=P["surface"],
-                                            progress_color=P["accent"], mode="determinate")
+        self.strip_bar = ctk.CTkProgressBar(self.strip, height=4, corner_radius=2, fg_color=T["surface"],
+                                            progress_color=T["accent"], mode="determinate")
         self.strip_bar.set(0)
-        self.strip_text = ctk.CTkLabel(self.strip, text="", font=self.f(12), text_color=P["muted"], anchor="w",
+        self.strip_text = ctk.CTkLabel(self.strip, text="", font=self.f(12), text_color=T["muted"], anchor="w",
                                        justify="left", wraplength=390)
         self.strip.grid_columnconfigure(0, weight=1)
         self.strip_bar.grid(row=0, column=0, sticky="we")
@@ -539,15 +563,23 @@ class App:
         self.pages = ctk.CTkFrame(self.root, fg_color="transparent")
         self.pages.grid(row=2, column=0, sticky="nsew", padx=(20, 8), pady=(4, 14))
         self.main = ctk.CTkFrame(self.pages, fg_color="transparent")
-        self.settings = ctk.CTkScrollableFrame(self.pages, fg_color="transparent", scrollbar_button_color=P["line"],
-                                               scrollbar_button_hover_color=P["muted"])
-        self.slide = None
-        self.build_main(old)
+        self.settings = ctk.CTkScrollableFrame(self.pages, fg_color="transparent", scrollbar_button_color=T["line"],
+                                               scrollbar_button_hover_color=T["muted"])
+        self.build_main()
         self.build_settings()
         self.show_page(self.page, restore_focus=False, animate=False)
 
-    def build_main(self, old_text):
-        P, k = self.P, self.k
+        # Слой для переходов: прозрачность окна анимирует Windows, а двигать или перекрашивать виджеты Tk каждый кадр — рывки.
+        v = self.veil = tk.Toplevel(self.root)
+        v.overrideredirect(True)
+        v.attributes("-alpha", 0.0)
+        v.transient(self.root)  # всегда над главным окном и сворачивается вместе с ним
+        v.update_idletasks()
+        h = user32.GetParent(v.winfo_id())
+        user32.SetWindowLongW(h, -20, user32.GetWindowLongW(h, -20) | 0x080800A0)  # NOACTIVATE, LAYERED, TOOLWINDOW, клики насквозь
+
+    def build_main(self):
+        P, T, k = self.P, self.T, self.k
         page = self.main
         page.grid_columnconfigure(0, weight=1)
         page.grid_rowconfigure(1, weight=1)
@@ -562,21 +594,18 @@ class App:
         self.c.tag_bind(self.headline, "<Button-1>", self.on_title_click)
         self.set_status(*self.status)
 
-        self.text = ctk.CTkTextbox(page, font=self.f(14), fg_color=P["surface"], text_color=P["text"],
-                                   corner_radius=14, border_spacing=12, wrap="word", scrollbar_button_color=P["line"])
+        self.text = ctk.CTkTextbox(page, font=self.f(14), fg_color=T["surface"], text_color=T["text"],
+                                   corner_radius=14, border_spacing=12, wrap="word", scrollbar_button_color=T["line"])
         self.text.grid(row=1, column=0, sticky="nsew", padx=(0, 12), pady=(4, 0))
         self.text.tag_config("hint", foreground=P["muted"])
-        if old_text:
-            self.text.insert("1.0", old_text + "\n\n")
-        else:
-            self.text.insert("1.0", "Здесь появится всё, что вы скажете.", "hint")
+        self.text.insert("1.0", "Здесь появится всё, что вы скажете.", "hint")
 
         foot = ctk.CTkFrame(page, fg_color="transparent")
         foot.grid(row=2, column=0, sticky="we", padx=(0, 12), pady=(10, 0))
-        self.stats = ctk.CTkLabel(foot, text="", font=self.f(12), text_color=P["muted"])
+        self.stats = ctk.CTkLabel(foot, text="", font=self.f(12), text_color=T["muted"])
         self.stats.pack(side="left")
         btn = dict(font=self.f(12), width=0, height=28, corner_radius=14, fg_color="transparent",
-                   hover_color=P["surface"], text_color=P["text"])
+                   hover_color=T["surface"], text_color=T["text"])
         ctk.CTkButton(foot, text="Очистить", command=self.clear, **btn).pack(side="right")
         ctk.CTkButton(foot, text="Копировать всё", command=self.copy_all, **btn).pack(side="right", padx=(0, 4))
         self.show_stats()
@@ -600,38 +629,38 @@ class App:
         c.tag_bind("orb", "<Leave>", lambda _: c.config(cursor=""))
 
     def build_settings(self):
-        P, page = self.P, self.settings
+        T, page = self.T, self.settings
         page.grid_columnconfigure(0, weight=1)
         row = iter(range(100))
 
         def section(title):
-            ctk.CTkLabel(page, text=title, font=self.f(13, True), text_color=P["text"], anchor="w").grid(
+            ctk.CTkLabel(page, text=title, font=self.f(13, True), text_color=T["text"], anchor="w").grid(
                 row=next(row), column=0, sticky="we", padx=(2, 12), pady=(14, 6))
-            card = ctk.CTkFrame(page, fg_color=P["surface"], corner_radius=14)
+            card = ctk.CTkFrame(page, fg_color=T["surface"], corner_radius=14)
             card.grid(row=next(row), column=0, sticky="we", padx=(0, 12))
             card.grid_columnconfigure(0, weight=1)
             return card
 
         def line(card, r, label, widget, hint=None):
-            ctk.CTkLabel(card, text=label, font=self.f(13), text_color=P["text"], anchor="w").grid(
+            ctk.CTkLabel(card, text=label, font=self.f(13), text_color=T["text"], anchor="w").grid(
                 row=r, column=0, sticky="w", padx=16, pady=(12, 0 if hint else 12))
             widget.grid(row=r, column=1, sticky="e", padx=16, pady=(12, 0 if hint else 12))
             if hint:
-                ctk.CTkLabel(card, text=hint, font=self.f(11), text_color=P["muted"], anchor="w", justify="left",
+                ctk.CTkLabel(card, text=hint, font=self.f(11), text_color=T["muted"], anchor="w", justify="left",
                              wraplength=340).grid(row=r + 1, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 12))
 
-        seg = dict(font=self.f(12), height=28, corner_radius=14, fg_color=P["line"], unselected_color=P["line"],
-                   selected_color=P["accent"], selected_hover_color=P["accent"], unselected_hover_color=P["line"],
-                   text_color=P["text"])
-        menu = dict(font=self.f(12), dropdown_font=self.f(12), height=28, corner_radius=10, fg_color=P["line"],
-                    button_color=P["line"], button_hover_color=P["muted"], text_color=P["text"],
-                    dropdown_fg_color=P["surface"], dropdown_text_color=P["text"], dropdown_hover_color=P["line"],
+        seg = dict(font=self.f(12), height=28, corner_radius=14, fg_color=T["line"], unselected_color=T["line"],
+                   selected_color=T["accent"], selected_hover_color=T["accent"], unselected_hover_color=T["line"],
+                   text_color=T["text"])
+        menu = dict(font=self.f(12), dropdown_font=self.f(12), height=28, corner_radius=10, fg_color=T["line"],
+                    button_color=T["line"], button_hover_color=T["muted"], text_color=T["text"],
+                    dropdown_fg_color=T["surface"], dropdown_text_color=T["text"], dropdown_hover_color=T["line"],
                     dynamic_resizing=False)
-        sw = dict(text="", width=44, switch_width=40, switch_height=22, progress_color=P["accent"],
-                  fg_color=blend(P["line"], P["muted"], 0.25 if P["mode"] == "dark" else 0.6),
+        sw = dict(text="", width=44, switch_width=40, switch_height=22, progress_color=T["accent"],
+                  fg_color=T["switch"],
                   button_color="#ffffff", button_hover_color="#ffffff")
-        small_btn = dict(font=self.f(12), width=0, height=26, corner_radius=13, fg_color=P["line"],
-                         hover_color=blend(P["line"], P["accent"], 0.3), text_color=P["text"])
+        small_btn = dict(font=self.f(12), width=0, height=26, corner_radius=13, fg_color=T["line"],
+                         hover_color=T["hover"], text_color=T["text"])
 
         # --- куда отправлять текст ---
         card = section("Куда отправлять текст")
@@ -643,7 +672,7 @@ class App:
         line(card, 4, "Дописывать в файл", ctk.CTkSwitch(card, variable=self.v["txt"], command=self.save_soon, **sw))
         f = ctk.CTkFrame(card, fg_color="transparent")
         f.grid(row=5, column=0, columnspan=2, sticky="we", padx=16, pady=(0, 12))
-        self.path_lbl = ctk.CTkLabel(f, text="", font=self.f(11), text_color=P["muted"], anchor="w")
+        self.path_lbl = ctk.CTkLabel(f, text="", font=self.f(11), text_color=T["muted"], anchor="w")
         self.path_lbl.pack(side="left")
         ctk.CTkButton(f, text="Изменить", command=self.pick_file, **small_btn).pack(side="right")
         self.show_path()
@@ -654,11 +683,13 @@ class App:
         theme.set(THEME_NAMES[self.s["theme"]])
         line(card, 0, "Тема", theme)
         sw_row = ctk.CTkFrame(card, fg_color="transparent")
+        self.swatches = {}
         for color in ACCENTS:
-            chosen = color == self.s["accent"]
-            ctk.CTkButton(sw_row, text="", width=24, height=24, corner_radius=12, fg_color=color, hover_color=color,
-                          border_width=3 if chosen else 0, border_color=P["text"],
-                          command=lambda c=color: self.set_accent(c)).pack(side="left", padx=(8, 0))
+            b = self.swatches[color] = ctk.CTkButton(
+                sw_row, text="", width=24, height=24, corner_radius=12, fg_color=color, hover_color=color,
+                border_width=3 if color == self.s["accent"] else 0, border_color=T["text"],
+                command=lambda c=color: self.set_accent(c))
+            b.pack(side="left", padx=(8, 0))
         line(card, 1, "Акцент", sw_row)
 
         # --- микрофон ---
@@ -669,7 +700,7 @@ class App:
         line(card, 0, "Устройство", mic)
         f = ctk.CTkFrame(card, fg_color="transparent")
         f.grid(row=1, column=0, columnspan=2, sticky="we", padx=16, pady=(0, 12))
-        self.mic_bar = ctk.CTkProgressBar(f, height=6, corner_radius=3, fg_color=P["line"], progress_color=P["accent"])
+        self.mic_bar = ctk.CTkProgressBar(f, height=6, corner_radius=3, fg_color=T["line"], progress_color=T["accent"])
         self.mic_bar.set(0)
         self.mic_bar.pack(side="left", fill="x", expand=True, padx=(0, 12))
         self.mic_btn = ctk.CTkButton(f, text="Стоп" if self.mic_stream else "Проверить", command=self.test_mic, **small_btn)
@@ -690,7 +721,7 @@ class App:
         comp.set(COMPUTE[self.s["compute"]])
         line(card, 3, "Вычисления", comp)
 
-        r = 4
+        r, self.sliders = 4, {}
         for key, label, steps, fmt, hint in (
             ("threshold", "Чувствительность к голосу", 14, lambda v: f"{round(v * 100)}%",
              "Выше — меньше срабатываний на шум, ниже — ловит тихую речь"),
@@ -702,58 +733,65 @@ class App:
             lo, hi = RANGES[key]
             head = ctk.CTkFrame(card, fg_color="transparent")
             head.grid(row=r, column=0, columnspan=2, sticky="we", padx=16, pady=(12, 0))
-            ctk.CTkLabel(head, text=label, font=self.f(13), text_color=P["text"]).pack(side="left")
-            value = ctk.CTkLabel(head, text=fmt(self.s[key]), font=self.f(12), text_color=P["muted"])
+            ctk.CTkLabel(head, text=label, font=self.f(13), text_color=T["text"]).pack(side="left")
+            value = ctk.CTkLabel(head, text=fmt(self.s[key]), font=self.f(12), text_color=T["muted"])
             value.pack(side="right")
-            slider = ctk.CTkSlider(card, from_=lo, to=hi, number_of_steps=steps, height=16, fg_color=P["line"],
-                                   progress_color=P["accent"], button_color=P["accent"],
-                                   button_hover_color=P["accent"])
+            slider = ctk.CTkSlider(card, from_=lo, to=hi, number_of_steps=steps, height=16, fg_color=T["line"],
+                                   progress_color=T["accent"], button_color=T["accent"],
+                                   button_hover_color=T["accent"])
             slider.set(self.s[key])
+            self.sliders[key] = (slider, value, fmt)
             slider.configure(command=lambda v, k=key, lbl=value, fm=fmt: self.on_slider(k, v, lbl, fm))
             slider.grid(row=r + 1, column=0, columnspan=2, sticky="we", padx=12, pady=(0, 2))
-            ctk.CTkLabel(card, text=hint, font=self.f(11), text_color=P["muted"], anchor="w", justify="left",
+            ctk.CTkLabel(card, text=hint, font=self.f(11), text_color=T["muted"], anchor="w", justify="left",
                          wraplength=340).grid(row=r + 2, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 6))
             r += 3
 
-        ctk.CTkLabel(card, text="Словарь", font=self.f(13), text_color=P["text"], anchor="w").grid(
+        ctk.CTkLabel(card, text="Словарь", font=self.f(13), text_color=T["text"], anchor="w").grid(
             row=r, column=0, sticky="w", padx=16, pady=(10, 6))
-        entry = ctk.CTkEntry(card, font=self.f(12), height=32, corner_radius=10, fg_color=P["bg"],
-                             border_color=P["line"], text_color=P["text"],
-                             placeholder_text="Claude, Python, Kubernetes…", placeholder_text_color=P["muted"])
+        entry = self.prompt_entry = ctk.CTkEntry(card, font=self.f(12), height=32, corner_radius=10, fg_color=T["bg"],
+                             border_color=T["line"], text_color=T["text"],
+                             placeholder_text="Claude, Python, Kubernetes…", placeholder_text_color=T["muted"])
         if self.s["prompt"]:
             entry.insert(0, self.s["prompt"])
         entry.bind("<KeyRelease>", lambda _: self.set_value("prompt", entry.get()[:500]))
         entry.grid(row=r + 1, column=0, columnspan=2, sticky="we", padx=16)
         ctk.CTkLabel(card, text="Имена и термины через запятую — модель будет писать их правильно", font=self.f(11),
-                     text_color=P["muted"], anchor="w", justify="left", wraplength=340).grid(
+                     text_color=T["muted"], anchor="w", justify="left", wraplength=340).grid(
             row=r + 2, column=0, columnspan=2, sticky="w", padx=16, pady=(4, 12))
 
         ctk.CTkButton(page, text="Сбросить настройки распознавания", font=self.f(12), width=0, height=28,
-                      fg_color="transparent", hover_color=P["surface"], text_color=P["muted"],
+                      fg_color="transparent", hover_color=T["surface"], text_color=T["muted"],
                       command=self.reset_recognition).grid(row=next(row), column=0, sticky="w", pady=(12, 8))
 
     def show_page(self, name, restore_focus=True, animate=True):
-        changed = name != self.page or self.slide is None and not self.main.winfo_ismapped() and not self.settings.winfo_ismapped()
+        if animate and (name != self.page or self.veil_dir):
+            self.tabs.set(name)
+            self.transition(lambda: self.show_page(name, restore_focus, False), self.pages)
+            return
         self.page = name
         self.tabs.set(name)
-        new, old, side = (self.main, self.settings, -1) if name == "Диктовка" else (self.settings, self.main, 1)
+        new, old = (self.main, self.settings) if name == "Диктовка" else (self.settings, self.main)
         if name != "Диктовка":
             fg = user32.GetForegroundWindow()
             if fg and fg != self.hwnd:
                 self.prev_fg = fg  # сюда вернём фокус, когда пользователь уйдёт из настроек
         old.place_forget()
-        if animate and changed:  # новая страница въезжает сбоку с плавным торможением
-            self.slide = (time.perf_counter(), new, side)
-            new.place(relx=0.06 * side, rely=0, relwidth=1, relheight=1)
-            self.kick()
-        else:
-            self.slide = None
-            new.place(relx=0, rely=0, relwidth=1, relheight=1)
+        new.place(relx=0, rely=0, relwidth=1, relheight=1)
         self.set_noactivate(name == "Диктовка")
         if name == "Диктовка" and restore_focus and self.hwnd and user32.GetForegroundWindow() == self.hwnd:
             if self.prev_fg and user32.IsWindow(self.prev_fg):
                 user32.SetForegroundWindow(self.prev_fg)
         self.update_strip(force=True)
+
+    def transition(self, swap, area):
+        """Плавная смена: слой цвета фона проявляется над area, под ним выполняется swap, затем слой тает."""
+        self.veil_swap = swap  # быстрые повторные клики: выполнится последний
+        if self.veil_a == 0:
+            self.veil.configure(bg=self.P["bg"])
+            self.veil.geometry(f"{area.winfo_width()}x{area.winfo_height()}+{area.winfo_rootx()}+{area.winfo_rooty()}")
+        self.veil_dir = 1
+        self.kick()
 
     def set_noactivate(self, on):
         """На вкладке диктовки окно не забирает фокус (текст идёт туда, где курсор), в настройках — обычное окно."""
@@ -769,13 +807,13 @@ class App:
         dt, self.last_frame = min(0.1, now - self.last_frame), now
         try:
             self.draw(dt)
-        except tk.TclError:  # окно как раз пересобирается
+        except tk.TclError:  # окно как раз закрывается
             pass
         except Exception as e:  # анимация не должна умирать навсегда из-за одной ошибки
             print("Ошибка кадра:", repr(e))
         self.frames += 1
         busy = (self.state in ("recording", "loading", "finishing") or self.particles or self.flash > 0
-                or self.mic_stream or self.slide or self.fade)
+                or self.mic_stream or self.veil_dir)
         step = self.frame_dt if busy else 0.1
         self.next_frame = max(self.next_frame + step, now + step * 0.5) if busy else now + step
         self.frame_job = self.root.after(max(1, int((self.next_frame - time.perf_counter()) * 1000)), self.frame)
@@ -787,30 +825,28 @@ class App:
             self.next_frame = time.perf_counter()
             self.frame_job = self.root.after(1, self.frame)
 
-    def rebuild(self):
-        """Смена темы: окно гаснет, пересобирается и мягко проявляется — без мигания виджетов."""
-        self.root.attributes("-alpha", 0.0)
-        try:
-            self.root.update_idletasks()
-            self.build()
-            self.root.update_idletasks()
-        finally:  # даже если сборка упала, окно не должно остаться невидимым
-            self.fade = time.perf_counter()
-            self.kick()
+    def tick_veil(self, dt):
+        if self.veil_dir > 0:
+            self.veil_a = min(1.0, self.veil_a + dt / 0.09)
+            if self.veil_a >= 1:
+                swap, self.veil_swap, self.veil_dir = self.veil_swap, None, -1
+                try:
+                    swap()
+                    self.root.update()  # дорисовать новое под слоем, а не на глазах
+                finally:  # слой не должен остаться висеть, даже если swap упал
+                    self.last_frame = time.perf_counter()  # время перерисовки не съедает начало проявления
+        elif self.veil_dir < 0:
+            self.veil_a = max(0.0, self.veil_a - dt / 0.2)
+            if self.veil_a == 0:
+                self.veil_dir = 0
+        a = self.veil_a
+        self.veil.attributes("-alpha", a * a * (3 - 2 * a))
 
     def draw(self, dt):
         P, c, (cx, cy), k, t = self.P, self.c, self.center, self.k, time.perf_counter()
-        if self.slide:
-            start, page, side = self.slide
-            p = min(1.0, (t - start) / 0.22)
-            page.place(relx=0.06 * side * (1 - p) ** 3, rely=0, relwidth=1, relheight=1)
-            if p >= 1:
-                self.slide = None
-        if self.fade:
-            p = min(1.0, (t - self.fade) / 0.2)
-            self.root.attributes("-alpha", 1 - (1 - p) ** 2)
-            if p >= 1:
-                self.fade = None
+        if self.veil_dir:
+            self.tick_veil(dt)
+            P = self.P  # тема могла смениться под слоем
         target = min(1.0, self.engine.level * 14) if self.state == "recording" else 0.0
         self.level += (target - self.level) * (1 - math.exp(-dt * (18 if target > self.level else 6)))  # быстро вверх, плавно вниз
 
@@ -873,7 +909,7 @@ class App:
             head, sub, _ = self.status
             self.strip_text.configure(text=f"{head}. {sub}", text_color=REC)
             return
-        self.strip_text.configure(text_color=self.P["muted"])
+        self.strip_text.configure(text_color=self.T["muted"])
 
         t = time.perf_counter()
         done, total = DownloadProgress.snapshot(self.engine.generation)
@@ -993,12 +1029,42 @@ class App:
     def set_theme(self, name):
         self.s["theme"] = {b: a for a, b in THEME_NAMES.items()}[name]
         self.save()
-        self.rebuild()
+        self.transition(self.apply_theme, self.root)
+
+    def apply_theme(self):
+        """Виджеты CTk перекрашивает сама CTk (цвета заданы парами), холст и заголовок окна — здесь."""
+        P = self.P = self.palette()
+        ctk.set_appearance_mode(P["mode"])
+        dark = ctypes.c_int(P["mode"] == "dark")
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(HWND(self.hwnd), 20, ctypes.byref(dark), 4)  # тёмный заголовок
+        user32.SetWindowPos(self.hwnd, None, 0, 0, 0, 0, 0x37)  # перерисовать рамку, не трогая место, размер и фокус
+        self.c.configure(bg=P["bg"])
+        self.c.itemconfig(self.headline, fill=P["text"])
+        self.text.tag_config("hint", foreground=P["muted"])
+        self.set_status(*self.status)
 
     def set_accent(self, color):
-        self.s["accent"] = color
+        old, self.s["accent"] = self.T, color
         self.save()
-        self.rebuild()
+        self.P, self.T = self.palette(), self.tones()
+        self.recolor(self.root, {old["accent"]: color, old["hover"]: self.T["hover"]})
+        for c, b in self.swatches.items():
+            b.configure(border_width=3 if c == color else 0)
+
+    def recolor(self, w, pairs):
+        """Меняет старый акцент на новый во всех виджетах. Кружки выбора акцента не трогаем — у них свой цвет."""
+        if w in self.swatches.values():
+            return
+        for opt in ("fg_color", "hover_color", "progress_color", "button_color", "button_hover_color",
+                    "selected_color", "selected_hover_color"):
+            try:
+                v = w.cget(opt)
+            except (ValueError, tk.TclError):  # у этого виджета нет такого цвета
+                continue
+            if isinstance(v, (str, tuple)) and v in pairs:
+                w.configure(**{opt: pairs[v]})
+        for child in w.winfo_children():
+            self.recolor(child, pairs)
 
     def set_mic(self, name):
         if self.mic_stream:
@@ -1008,8 +1074,11 @@ class App:
     def reset_recognition(self):
         for key in ("threshold", "pause", "beam", "prompt"):
             self.s[key] = DEFAULTS[key]
+        for key, (slider, label, fmt) in self.sliders.items():
+            slider.set(self.s[key])
+            label.configure(text=fmt(self.s[key]))
+        self.prompt_entry.delete(0, "end")
         self.save()
-        self.rebuild()
 
     def test_mic(self):
         if self.mic_stream:
@@ -1252,6 +1321,7 @@ assert plural(1, "слово", "слова", "слов") == "слово" and plu
 assert plural(23, "слово", "слова", "слов") == "слова" and normalize("Сделай бочку!") == "сделай бочку"
 assert blend("#000000", "#ffffff", 0.5) == "#808080" and mb(1_700_000_000) == "1,6 ГБ" and mb(5 * 2**20) == "5 МБ"
 assert not is_junk("Добавь субтитры к видео") and is_junk("Субтитры сделал DimaTorzok")
+assert sanitize({"path": OLD_PATH})["path"] == DEFAULTS["path"] and sanitize({"path": "D:\\a.txt"})["path"] == "D:\\a.txt"
 
 if __name__ == "__main__":
     App().root.mainloop()
